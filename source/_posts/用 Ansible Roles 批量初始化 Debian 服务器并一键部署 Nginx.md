@@ -6,30 +6,22 @@ categories:
 tags: 
   - Linux
 banner: /img/head.png
-description: 本文记录了用 Ansible Roles 和两个 playbook 批量初始化 3 台 Debian 服务器并一键部署 Nginx，并通过 `/hello` 探针和 `changed=0` 验证幂等的实践。
+description: 三台 Debian 主机用 Ansible Roles 做初始化，再用 playbook 部署 Nginx，靠 /hello 与 changed=0 验证幂等。
 ---
 
-> 一次「从零到可用 Web 集群」的实践记录：3 台 Debian 受控机，2 个 playbook，6 个初始化步骤，1 个 `/hello` 探针。
-> 项目：`ansible_project`（MIT-0）
+三台 Debian 受控机、两个 playbook、六个初始化任务，外加一个 `/hello` 探针，这就是 `ansible_project`（MIT-0）的全部。动手之前我想清楚了一件事，手工配出来的环境，第三台永远和第一台不一样，而且没人说得清差在哪里，这种差异最后都会变成排错时的糊涂账。
 
----
+所以这次的目标是把它写死成流程。控制机 `vm1` 用 SSH 密钥加 sudo 管住三台受控机，一次做完主机名、`ops` 用户、免密 sudo、SSH 密钥、apt 源和 SSH 加固这六件事，再用另一个 playbook 把 Nginx 装好、配好、首页换掉，最后要求整套流程可重跑，再跑一遍 `changed=0`。
 
-## 一、为什么要做这件事
+## 一、为什么不写成一个大 playbook
 
-手工装环境的问题是「第三台永远和第一台不一样」。这次的目标很具体：
+初始化（init）和业务部署（nginx）的生命周期完全不同，前者一辈子跑一次，后者要反复迭代。混在一个 playbook 里，每改 Nginx 配置都要把整套初始化重跑一遍，风险白白放大，拆成 Roles 之后 `Init.yaml` 和 `site.yaml` 谁变谁跑。
 
-- 控制机 `vm1`（Debian，装 ansible-core）通过 **SSH 密钥 + sudo** 批量管理 3 台受控机；
-- 受控机 `debian1~3` 一次性完成基础初始化：主机名、`ops` 用户、免密 sudo、SSH 密钥、apt 源、SSH 加固；
-- 再用一个 playbook 把 Nginx 装好、配好、首页换掉，并提供 `/hello` 探针；
-- 要求**幂等**：再跑一遍 `changed=0`。
+## 二、拓扑和清单
 
-选 Roles 而不是「一个大 playbook 从头写到尾」，是因为初始化（init）和业务部署（nginx）的生命周期完全不同：前者一辈子跑一次，后者要反复迭代。
+控制机 `vm1` 装 Debian 和 ansible-core，带一个 `ansible.posix` collection，三台受控机 `debian1~3` 都落在 Host-Only 的 192.168.88.0/24 上。另一张 NAT 网 192.168.118.0/24 专门出网和拉 apt 包，验证与内网互访只走 Host-Only。
 
----
-
-## 二、拓扑与环境
-
-```
+```text
                         192.168.88.100
                         ┌──────────────┐
                         │ Debian       │
@@ -53,12 +45,11 @@ description: 本文记录了用 Ansible Roles 和两个 playbook 批量初始化
 | 控制机 | vm1 | Debian，ansible-core + `ansible.posix` |
 | 受控机 | debian1/2/3 | Debian，Python 3.13，部署 Nginx |
 
+## 三、目录结构先定死
 
----
+目录一次定下来，后面加东西就不用改形状。`defaults` 和 `vars` 我都留着，前者放用户可能想覆盖的东西，也就是 apt 镜像地址，后者放角色内部真正的常量，现在 `vars` 是空的，标准骨架还在，以后往里塞内容不必动别的文件。
 
-## 三、目录结构
-
-```
+```text
 ansible_project/
 ├── inventory.ini          # 主机清单（web 组：debian1~3）
 ├── Init.yaml              # 基础初始化 playbook
@@ -80,13 +71,9 @@ ansible_project/
         └── vars/  meta/  tests/  README.md
 ```
 
-`defaults` 和 `vars` 都留着，是有意为之：`defaults` 放「用户可能想覆盖的」（apt 镜像），`vars` 放「角色内部真正的常量」。现在 `vars` 是空的，但保持了标准骨架，后面加东西不用改结构。
+## 四、init 角色里的六个动作
 
----
-
-## 四、init 角色：把「新机器标准动作」固化
-
-6 个任务，每个任务在注释里都写了对应的原生 Linux 命令——这是我坚持的习惯，Ansible 抹平了细节，但出问题时必须能落到 shell 上排查。
+六个任务，每个任务的注释里都写了对应的原生 Linux 命令，这是我坚持的习惯。Ansible 把细节抹平了，出问题的时候还是得落回 shell 去查，注释里没有等价命令，排错就只能一点点猜。
 
 | # | 任务 | 模块 | 等价的 shell |
 |---|------|------|--------------|
@@ -97,7 +84,9 @@ ansible_project/
 | 5 | apt 源 | `template` + `notify` | `cp` 备份 + 改 `sources.list` + `apt-get update` |
 | 6 | SSH 加固 | `lineinfile` ×2 + `notify` | `sed` 改 `sshd_config` + `systemctl restart ssh` |
 
-### 4.1 主机名用 `inventory_hostname`
+### 4.1 主机名交给清单
+
+主机名不写死，取 `inventory_hostname`，清单里叫什么机器上就是什么，`debian1` 这台一定叫 `debian1`。这是清单即事实来源的最小体现，以后加机器也不用回头改硬编码。
 
 ```yaml
 - name: 设置主机名为inventory里的名字
@@ -105,9 +94,9 @@ ansible_project/
     name: "{{ inventory_hostname }}"
 ```
 
-变量不写死，主机名就直接和清单对齐：`debian1` 这台机器的主机名一定叫 `debian1`。这是「清单即事实来源」的最小体现。
+### 4.2 免密 sudo 靠 validate 兜底
 
-### 4.2 免密 sudo 的关键在 `validate`
+直接往 sudoers.d 里 `echo` 一行，语法错一处 sudo 就整体报废，只能靠控制台或者单用户模式救回来，所以这个操作我不敢不带校验，宁可多写一行 validate。
 
 ```yaml
 - name: 给ops免密sudo
@@ -120,9 +109,11 @@ ansible_project/
     validate: "visudo -cf %s"
 ```
 
-**这是整个角色里我最有安全感的一行。** 直接 `echo` 写 sudoers 一旦语法错，sudo 就整体报废，只能靠控制台/单用户模式救回来。`validate` 让 Ansible 先把内容写到临时文件、用 `visudo -cf` 校验，通过了才覆盖正式文件。加上 `mode: 0440` 和 `owner: root`，才符合 sudoers.d 的要求（权限过宽 sudo 会直接忽略该文件）。
+`validate` 让 Ansible 先把内容写进临时文件，用 `visudo -cf` 过一遍才覆盖正式文件，`mode: 0440` 和 `owner: root` 也不是可选项，权限过宽 sudo 会直接忽略这个文件。整个角色里这一行是我最有安全感的地方，它把不可逆的操作换成了一次允许失败的校验。
 
 ### 4.3 apt 源模板化
+
+模板只认 `ansible_distribution_release`，自动取 `bookworm` 这类代号，换发行版不用动内容。镜像地址抽到 `defaults/main.yml`，想换国内源改一处就够，也可以在 playbook 里覆盖。
 
 ```jinja
 {{ ansible_managed | comment }}
@@ -133,12 +124,9 @@ deb {{ apt_mirror }} {{ ansible_distribution_release }}-updates main contrib non
 deb {{ apt_mirror_security }} {{ ansible_distribution_release }}-security main contrib non-free non-free-firmware
 ```
 
-- `ansible_distribution_release` 自动取 `bookworm` 之类的代号，换发行版不用改模板；
-- 镜像地址抽到 `defaults/main.yml`，想换国内源只改一处、或在 playbook 里覆盖；
-- `backup: true` 保留原文件，出事能回滚；
-- 改动后 `notify: 更新apt缓存`，只有真的变了才 `apt-get update`——这正是幂等的关键。
+`backup: true` 会保留原文件，改坏了能回滚。文件变化之后用 `notify: 更新apt缓存` 触发 handler，没变就不跑 `apt-get update`，这正是幂等的关键所在。
 
-### 4.4 SSH 加固：改完必须重启，但只能重启一次
+### 4.4 SSH 加固和那个顺序陷阱
 
 ```yaml
 - name: 禁止root密码登录
@@ -156,15 +144,15 @@ deb {{ apt_mirror_security }} {{ ansible_distribution_release }}-security main c
   notify: 重启ssh
 ```
 
-两个任务都 notify 同一个 handler。Ansible 的 handler 在执行阶段**对同名 handler 去重**，所以即便两处都变更，`ssh` 也只重启一次——这比在任务里直接 `service: state=restarted` 优雅得多。
+两个任务 notify 同一个 handler，Ansible 在执行阶段对同名 handler 去重，所以即便两处都变更，`ssh` 也只重启一次，这比在任务里直接写 `service: state=restarted` 优雅得多。
 
-`regexp: '^#?PermitRootLogin'` 同时匹配「被注释掉的默认行」和「已改过的行」，所以第一次是替换注释行，第二次跑就是无操作。
+`regexp: '^#?PermitRootLogin'` 同时匹配被注释掉的默认行和已经改过的行，第一次跑是替换注释行，第二次跑就是无操作，重复执行不会把这份配置改出第二种写法。
 
-> ⚠️ 顺序陷阱：加固**会关闭密码登录**。务必确认 `ops` 用户的密钥登录已经生效再跑这一步，否则会把自己锁在门外。项目 README 里也专门写了这条警告，我认为这是必须写进文档的第一优先级安全提示。
+顺序上有个坑得先说清楚。加固会关闭密码登录，跑之前务必确认 `ops` 用户的密钥登录已经生效，否则就是把自己锁在门外。项目 README 里专门写了这一条，我认为它应该排在安全提示的第一位，因为代价是失去入口。
 
----
+## 五、nginx 角色只有四步
 
-## 五、nginx 角色：部署只是四步
+部署本身不复杂，装包、启动、渲染配置、部署首页，第 3、4 步都 `notify: 重启 nginx`，同样只重启一次。
 
 ```yaml
 - name: 安装Nginx        → apt: name=nginx state=present
@@ -173,18 +161,20 @@ deb {{ apt_mirror_security }} {{ ansible_distribution_release }}-security main c
 - name: 部署应用首页     → copy: index.html → /var/www/html/index.nginx-debian.html
 ```
 
-第 3、4 步都 `notify: 重启 nginx`，同样只重启一次。
+### 5.1 Debian 的默认首页不叫 index.html
 
-### 5.1 一个 Debian 特有的坑：默认首页叫 `index.nginx-debian.html`
+在 Debian 和 Ubuntu 上，Nginx 装完的欢迎页文件名是 `index.nginx-debian.html`，不是 `index.html`。只往 `/var/www/html/index.html` 丢文件，浏览器打开的还是欢迎页，而 `curl` 又确实返回 200，第一次遇到的人容易在终端前卡很久。
 
 ```nginx
 root /var/www/html;
 index index.nginx-debian.html index.html;
 ```
 
-在 Debian/Ubuntu 上，Nginx 装完的欢迎页文件名是 `index.nginx-debian.html`，不是 `index.html`。如果你只往 `/var/www/html/index.html` 丢文件，浏览器打开的仍然是 Nginx 的欢迎页——而 `curl` 又确实返回 200，非常迷惑。所以模板里显式把 `index.nginx-debian.html` 排在前面，并且把自定义首页直接覆盖到这个名字上，双保险。
+模板里把 `index.nginx-debian.html` 显式排在前面，自定义首页也直接覆盖到这个文件名上，两条同时做才稳，只靠其中一条，访问根路径时仍可能落到欢迎页。
 
-### 5.2 `/hello` 探针：把「部署成功」变成可验证的字符串
+### 5.2 /hello 探针
+
+这个三行配置是整个项目里性价比最高的东西，`=` 是精确匹配，不受 `location /` 的 `try_files` 影响，不会 404，拿来做部署后的自检刚好。
 
 ```nginx
 location = /hello {
@@ -193,8 +183,6 @@ location = /hello {
 }
 ```
 
-这个 3 行配置是整个项目里性价比最高的东西：
-
 ```bash
 $ curl http://192.168.118.101/hello
 hello from debian1 (192.168.118.101)
@@ -202,37 +190,29 @@ $ curl http://192.168.118.102/hello
 hello from debian2 (192.168.118.102)
 ```
 
-- `=` 精确匹配，不受 `location /` 的 `try_files` 影响，不会 404；
-- 模板在**渲染时**就把主机名和 IP 烤进去了，所以每条返回都能证明「这台机器收到了属于它自己的配置」，而不是三台跑的是同一份配置；
-- `add_header` 保证浏览器/终端不会把纯文本当 HTML 下载。
+模板在渲染时就把主机名和 IP 烤进去了，每条返回都能证明这台机器收到的是自己的配置，而不是三台共用一份。`add_header` 保证浏览器和终端不会把纯文本当 HTML 下载，配置渲染正确、服务在跑、清单映射正确，一条 `curl` 就同时验证了。
 
-配置渲染正确、服务在跑、主机清单映射正确——一条 `curl` 同时验证了三件事。
+## 六、执行顺序是先 root 后 ops
 
----
-
-## 六、执行流程
-
-### 6.1 首次初始化：ops 用户还不存在
+首跑有个鸡生蛋问题，清单里写的是 `ansible_user=ops`，但第一次跑的时候 `ops` 还没被创建，所以临时用 `-u root -k` 覆盖连接用户，交互输入密码。这是整套流程里唯一一次需要密码的地方。
 
 ```bash
 ansible-playbook Init.yaml -i inventory.ini -u root -k
 ```
 
-鸡生蛋问题：清单里 `ansible_user=ops`，但第一次跑时 `ops` 还没被创建。所以首跑临时用 `-u root -k`（交互输入密码）覆盖连接用户。这一步是**唯一一次**需要密码。
-
-### 6.2 部署 Nginx
+`ops`、密钥、免密 sudo 都就位之后，`site.yaml` 就能完全无密码、无交互地跑，之后每次部署都是这个形态，人不用守在机器前面。
 
 ```bash
 ansible-playbook site.yaml -i inventory.ini
 ```
 
-此时 `ops` + 密钥 + 免密 sudo 都已就位，可以完全无密码、无交互地跑。如果用到加密变量：
+用到加密变量的时候，再多给一个 vault 密码文件，用 `--vault-password-file` 指到仓库外面那份就行，不用交互输入。
 
 ```bash
 ansible-playbook site.yaml -i inventory.ini --vault-password-file ~/.vault_pass
 ```
 
-### 6.3 验证
+验证按五项来，命令都在下面这段里，逐条抄就行。
 
 ```bash
 # 1) 连通性：三台全返回 pong
@@ -254,11 +234,9 @@ ansible-playbook Init.yaml -i inventory.ini
 ansible-playbook site.yaml -i inventory.ini
 ```
 
-第 5 步是我认为「这个项目算不算完成」的唯一判据。`PLAY RECAP` 里 `changed=0`、`failed=0`，说明所有任务都正确使用了声明式模块、且 handler 没有乱触发。
+第 5 步是我判断这个项目算不算完成的唯一判据。`PLAY RECAP` 里 `changed=0`、`failed=0`，说明所有任务都用了声明式模块，handler 也没有乱触发。
 
----
-
-## 七、踩坑与复盘
+## 七、复盘
 
 | 问题                    | 现象                    | 处理                                                                      |
 | --------------------- | --------------------- | ----------------------------------------------------------------------- |
@@ -269,17 +247,8 @@ ansible-playbook site.yaml -i inventory.ini
 | 两处改 `sshd_config`     | 担心重启两次断开              | 同名 handler 自动去重                                                         |
 | vim 交换文件误入仓库          | `.Init.yaml.wap` 之类   | `.gitignore` 排除 `*.wap/*.swp/*.swo`（本次目录里确实还残留一个 `.wap`，说明规则加得及时但清理要跟上） |
 
----
-## 八 、小结
+这个项目的价值不在几行 YAML 装了 Nginx，而在把三件容易出事的事情变成可重复、可验证、可回退的流程。Roles 加 defaults 保证一次写好、N 台一致，`changed=0` 证明幂等，`/hello` 证明每台跑的是自己的配置，`backup: true` 留了回滚余地，`validate` 挡住 sudoers 的语法风险，SSH 加固带着明确的安全前提。
 
-这个项目的价值不在「几行 YAML 装了 Nginx」，而在于把三件容易出事的操作变成了可重复、可验证的流程：
-
-- **可重复**：Roles + defaults，一次写好，N 台机器一致；
-- **可验证**：`changed=0` 证明幂等，`/hello` 证明「每台机器跑的是自己的配置」；
-- **可回退**：apt 源 `backup: true`、sudoers `validate`、SSH 加固有明确的安全前提。
-
-清单里的 3 台机器、2 个 playbook、6 个初始化任务和 1 个 `/hello` 探针——从裸机到「三台可访问、主机名正确、运维用户就位、SSH 已加固」的 Web 节点，一条命令的事。
-
----
+清单里三台机器、两个 playbook、六个初始化任务和一个 `/hello` 探针，凑起来就是从裸机到三台可访问、主机名正确、运维用户就位、SSH 已加固的 Web 节点，一条命令的事。
 
 *环境：Debian，ansible-core，`ansible.posix` collection；受控机 Python 3.13（`/usr/bin/python3.13`）；License MIT-0。*

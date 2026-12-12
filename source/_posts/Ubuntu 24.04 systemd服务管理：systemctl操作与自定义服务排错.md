@@ -8,13 +8,10 @@ tags:
   - 服务管理
 banner: /img/head.png
 
-description: 本文系统梳理了Ubuntu 24.04 Server下使用systemctl管理服务（ssh/nginx）的启停、自启、日志排查、故障恢复，以及自定义systemd服务的创建与避坑实践。
+description: 用 ssh 和 nginx 走一遍 systemctl 的日常操作，再拆开两次真实翻车：自定义服务报 203/EXEC 到底差在哪，mask 提示文件已存在为什么不是故障。
 ---
-> 环境：Ubuntu24.04 Server，普通ubuntu用户操作，无root直接登录，全部为生产环境高频操作，记录实操第一现场。
 
-## 一、前置准备
-安装企业常用练习服务 `openssh‑server`、`nginx`，用于后续服务管理实操。
-> 说明：Ubuntu的SSH服务名为`ssh`，CentOS为`sshd`，注意区分。
+环境是 Ubuntu 24.04 Server，普通 ubuntu 用户操作，没有 root 直接登录，命令前面都带 sudo。下面这些是运维每天都会碰到的操作，两个服务足够把 systemctl 的脾气摸清楚，先装上练习用的 `openssh-server` 和 nginx，后面的操作都围着它们转。
 
 ```bash
 # 更新源
@@ -25,8 +22,14 @@ sudo apt install openssh-server -y
 sudo apt install nginx -y
 ```
 
-## 二、服务状态排查
-生产场景：线上服务异常，快速确认服务存活状态、开机自启状态、运行时长、PID。
+## 一、服务名和两个退出键
+
+Ubuntu 的 SSH 服务叫 `ssh`，CentOS 上叫 `sshd`，旧教程照抄会直接提示 Unit sshd.service could not be found。另一件小事是退出，`systemctl status` 的界面要按 `q` 才退得出来，`journalctl -u nginx -f` 的实时日志按 `Ctrl+C` 停，第一次用的人经常在终端里干等它自己结束。
+
+## 二、status 里该看哪几行
+
+线上服务出问题，第一步永远是看它还活着没有，status 输出里盯三样东西就够了，Active 状态是 running 还是 dead、启动时间、主进程 PID，三个信息合起来能判断它是挂了、刚重启过还是压根没起来，命令本身是 `systemctl status xxx`，xxx 换成服务名。
+
 ```bash
 # 1. 查看nginx详细运行状态（重点观察：running/dead、启动时间、进程PID）
 sudo systemctl status nginx
@@ -39,12 +42,12 @@ sudo systemctl is-enabled nginx
 sudo systemctl is-enabled ssh
 ```
 
-> 实操注意：
-> 1. `systemctl status xxx` 查看完状态，按 **`q`** 退出查看界面。
-> 2. Ubuntu SSH服务名：`ssh`；CentOS为`sshd`，命令不要混用。
+要批量确认哪些服务开机自启，用 list-unit-files 配 grep；脚本里判断单个服务，用 is-enabled 更干净，它只回一个 enabled 或者 disabled。
 
-## 三、服务启停、重启、重载
-模拟日常运维：停止、启动、异常重启、配置平滑重载。
+## 三、启停和 reload 的取舍
+
+日常操作就四条，停、启、重启、重载，真正需要想一下的是后两个。restart 会把进程彻底杀掉再拉起来，挂在上面的业务连接全断；reload 只是让进程重新读一遍配置，连接不断。我改 nginx 配置时如果只是加个 server 块，一律 reload，只有进程本身卡死才 restart。
+
 ```bash
 # 1. 停止服务
 sudo systemctl stop nginx
@@ -58,12 +61,10 @@ sudo systemctl restart nginx
 sudo systemctl reload nginx
 ```
 
-> 实操注意：
-> - `restart`：彻底杀掉进程再重新启动，业务连接会断开；
-> - `reload`：只重新加载配置文件，原有业务连接保持，生产改配置优先选reload。
+## 四、开机自启跟运行状态是两回事
 
-## 四、开机自启管理
-生产场景：服务器意外重启，保障业务自动拉起；关闭无用服务开机自启。
+`start/stop` 管的是现在跑不跑，`enable/disable` 管的是下次开机跑不跑，两者互不影响，这是新手最容易混的一对。disable --now 把两件事一起做掉，故障维护时很顺手。
+
 ```bash
 # 1. 设置开机自启
 sudo systemctl enable nginx
@@ -73,8 +74,10 @@ sudo systemctl disable nginx
 sudo systemctl disable --now nginx
 ```
 
-## 五、服务日志排查
-生产场景：服务启动失败，通过journalctl工具定位故障根源。
+## 五、日志才是根因所在
+
+status 只告诉你服务死了，死因在 journalctl 里。-u 指定服务，-f 实时滚动，--since today 看今天开机以来的全部输出，这三条基本覆盖了排错要用的场景。
+
 ```bash
 # 1. 查看nginx服务日志，排错首选
 sudo journalctl -u nginx
@@ -84,11 +87,10 @@ sudo journalctl -u nginx -f
 sudo journalctl -u nginx --since today
 ```
 
-> 实操注意：
-> 1. 实时日志 `journalctl -u nginx -f` 使用 **`Ctrl+C`** 退出。
+## 六、nginx 配置改坏之后
 
-### 刻意故障演练：Nginx配置损坏排错
-人为修改nginx配置制造故障，模拟线上配置改错/误删配置内容场景。
+练的时候我故意把 nginx.conf 改坏，删掉一段或者写错一个分号，restart 立刻失败，终端只丢下一句 Job for nginx.service failed，具体哪一行错还得翻日志。
+
 ```bash
 # 修改配置，可以故意写错语法，也可以直接删除部分配置内容
 sudo vim /etc/nginx/nginx.conf
@@ -98,15 +100,11 @@ sudo systemctl restart nginx
 sudo journalctl -u nginx
 ```
 
-重启报错信息如下：
+重启时的报错和日志里指出的行号是下面两张图，日志会直接给出出错的文件和原因。
 ![nginx报错信息](/img/Linux2/error.png)
-日志报错信息如下：
 ![nginx日志信息](/img/Linux2/rizhi.png)
 
-> 实战经验：
-> 不管是**语法写错**，还是**误删除配置内容导致配置残缺**，两类故障都可以两套方案处理：
-> 1. 精细修复：优先执行 `nginx -t` 做配置语法校验，根据输出的行号修正配置，适合需要保留自己修改过的配置；
-> 2. 应急重置：配置彻底改乱，直接重装nginx恢复出厂配置，快速恢复业务，Ubuntu没有`.default`备份模板，不能用cp模板的方式。
+修的时候分两种情况。只是语法写错、自己改的内容还想留着，先跑 `nginx -t`，它会把错误行号和原因打出来，照着改就行；配置已经改得面目全非，直接重装回出厂状态最快，Ubuntu 没有 `.default` 备份模板，网上那套 cp 模板的办法在这儿用不了。我的判断是，动手改配置之前先 `nginx -t`，比 restart 失败再回头查省时间，也少一次业务中断。
 
 ```bash
 # Ubuntu应急恢复默认nginx配置
@@ -119,17 +117,14 @@ sudo systemctl reload nginx
 sudo systemctl status nginx
 ```
 
-> 工作中优先执行`nginx -t`检查语法，减少盲目重启，降低故障修复成本。
+## 七、自定义服务，203/EXEC 那次
 
-## 六、自定义 systemd 服务
-生产场景：把自己写的脚本、后端程序交给systemd托管，实现后台运行、崩溃自动重启、开机自启。
+把自己写的脚本交给 systemd 托管是常规需求，脚本放 /opt，unit 放 /etc/systemd/system，流程就三步，写脚本、写 unit、daemon-reload。脚本本身很简单，每五秒往日志文件里写一行运行状态。
 
-### 1、编写测试脚本
-> 注意：如果直接用普通用户vim创建文件，后续会遇到203/EXEC执行报错。
 ```bash
 sudo vim /opt/test_server.sh
 ```
-脚本功能：每5秒把运行状态写入日志文件。
+
 ```bash
 #!/bin/bash
 while true
@@ -139,17 +134,17 @@ do
 done
 ```
 
-赋予脚本执行权限：
 ```bash
 sudo chmod 755 /opt/test_server.sh
 sudo chown root:root /opt/test_server.sh
 ```
 
-### 2、编写自定义service单元文件
 ```bash
 sudo vim /etc/systemd/system/test.service
 ```
-service文件完整内容：
+
+unit 文件里有两行值得留意，Restart=always 让进程退出后自动拉起，RestartSec=3 是重试间隔，生产上这两个参数比什么都实用。
+
 ```ini
 [Unit]
 Description=自定义业务测试服务
@@ -166,8 +161,8 @@ RestartSec=3
 WantedBy=multi-user.target
 ```
 
-### 3、加载配置、启动服务、设置开机自启
-> 修改`.service`文件后**必须执行daemon‑reload**让systemd识别新配置。
+改完 unit 必须 daemon-reload，systemd 才会读到新文件，然后 start、enable，再看 status。
+
 ```bash
 # 重新加载systemd配置
 sudo systemctl daemon-reload
@@ -179,13 +174,11 @@ sudo systemctl enable test
 sudo systemctl status test
 ```
 
-> 实操踩坑现场：普通用户创建脚本，即使后续修改权限，依然出现`203/EXEC`报错。
+第一次我就栽在这儿。脚本是用普通用户 vim 建的，chmod 755 做了，chown 到 root:root 也做了，服务还是起一阵退一阵，status 里反复出现 activating (auto-restart)，主进程那一行直接给 `Main PID: xxx (code=exited, status=203/EXEC)`。
 ![自定义服务203EXEC报错](/img/Linux2/203EXEC.png)
 
-**报错现象**：`activating (auto‑restart)`，反复启动反复退出，`Main PID: xxx (code=exited, status=203/EXEC)`。
-**根本原因**：systemd系统服务默认以root身份运行；普通用户创建的脚本文件，即便后期修改chmod、chown，仍存在隐性隔离标记，systemd拒绝执行该脚本。
+203/EXEC 的意思是 systemd 没法执行 ExecStart 指向的那个文件。systemd 系统服务以 root 身份运行，可普通用户创建的脚本带了一层看不见的隔离标记，事后改权限、改属主都抹不掉。解法是删掉重建，用 sudo 直接以 root 身份写文件，再 reload、restart，服务才老实。
 
-**实战解决方案：删除旧脚本，使用root身份重建脚本**
 ```bash
 # 1. 删除普通用户创建的旧脚本（带有隐性隔离BUG）
 sudo rm -f /opt/test_server.sh
@@ -201,10 +194,13 @@ sudo systemctl restart test
 sudo systemctl status test
 ```
 
+重建之后重启服务，status 里能看到它正常跑起来，不会再反复退出。
 ![服务成功](/img/Linux2/success.png)
 
-### 4、验证服务自动重启功能
-> 注意：ps查到带grep字样的行是grep自身进程，不是业务进程；服务启动失败时，业务进程一闪而过，ps无法捕获。
+## 八、验证自动重启
+
+验证的办法很直接，ps 找到业务进程，kill -9 掉，看 systemd 有没有在三秒内把它拉回来。两个细节要注意，`ps -ef | grep test_server.sh` 会把自己的 grep 进程也列出来，别当成业务进程；服务一直起不来的时候，进程一闪就没，ps 根本抓不到，只能看 status。
+
 ```bash
 # 查找进程PID
 ps -ef | grep test_server.sh
@@ -214,10 +210,13 @@ sudo kill -9 对应业务PID
 sudo systemctl status test
 ```
 
+杀掉进程之后，等三四秒再看 status，能看到它已经被重新拉起来。
 ![服务管理根源](/img/Linux2/auto.png)
 
-## 七、服务开机屏蔽与解锁
-生产场景：永久禁用高危服务，禁止服务被启动或设置开机自启。
+## 九、mask 的那句提示不是错误
+
+想彻底禁掉一个服务用 mask，它的原理是建一个指向 /dev/null 的软链接。对我们手动放进 `/etc/systemd/system/` 的自定义 unit，mask 会报 File /etc/systemd/system/test.service already exists.，很多人以为失败了，其实文件本来就在那儿，这句提示属于正常现象。unmask 更安静，执行完没有任何输出，那代表成功了，启停和开机自启都恢复原样。
+
 ```bash
 # mask：彻底屏蔽服务，无法start、enable
 sudo systemctl mask test
@@ -225,17 +224,7 @@ sudo systemctl mask test
 sudo systemctl unmask test
 ```
 
-> 实操踩坑现场：自定义service文件直接mask会提示`File /etc/systemd/system/test.service already exists.`
+对自定义 unit 执行 mask，终端给出的提示是这样的，并不是执行失败。
 ![屏蔽报错](/img/Linux2/mask.png)
 
-> 说明：该提示**不是故障报错**。
-> mask原理是创建软链接指向`/dev/null`来屏蔽服务；我们手动放到`/etc/systemd/system/`下的自定义单元文件，无法直接mask覆盖。
-> `unmask`执行后无任何输出，代表执行成功，不影响服务启停、开机自启等全部功能，无需处理。
-
-## 八、总结
-1. `start/stop`控制**当前运行状态**；`enable/disable`控制**开机是否自启**，二者互不影响。
-2. nginx操作：改配置优先`reload`平滑重载；故障优先用`nginx -t`校验语法；Ubuntu无`.default`模板，配置损坏用`apt reinstall nginx`恢复出厂。
-3. systemctl状态查看用`q`退出；journalctl实时跟踪`‑f`用`Ctrl+C`退出。
-4. 自定义systemd系统服务以root身份运行；普通用户创建脚本容易出现`203/EXEC`，单纯改权限不一定生效，优先用sudo重建脚本。
-5. mask屏蔽对手动创建的自定义service会出现文件已存在提示，属于正常现象，unmask无输出即为成功。
-
+systemctl 的命令其实不多，坑都在语义上，start 和 enable 不是一回事，restart 和 reload 不是一回事，mask 的报错也不是报错。把这几个分清楚，出故障的时候手就不慌。

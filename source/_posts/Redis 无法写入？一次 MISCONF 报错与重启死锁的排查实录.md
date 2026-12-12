@@ -6,12 +6,12 @@ categories:
 tags: 
   - Redis
 banner: /img/head.png
-description: 一次真实故障复盘：Redis 因 dir 指向根目录导致 BGSAVE 失败、触发 MISCONF 写保护，以及 systemctl 重启卡死的排查过程与修复、预防方案。
+description: 源码安装的 Redis 把 dir 落在根目录，BGSAVE 失败触发写保护，CONFIG SET 被拒、systemctl 重启卡死，排查与修复经过。
 ---
 
-# Redis `MISCONF` 写保护故障完整总结
+## 一、删一个键删出了 `MISCONF`
 
-## 一、故障现象
+在测试机上删一个临时键，`DEL` 被拒了，终端回了一行 `MISCONF`，我起初以为只是这个键或者权限的问题，可读命令在同一个连接上照常返回，被拦的是整类写操作。
 
 ```redis
 127.0.0.1:6379> DEL k2
@@ -19,69 +19,54 @@ description: 一次真实故障复盘：Redis 因 dir 指向根目录导致 BGSA
 Commands that may modify the data set are disabled...
 ```
 
-所有写命令（`DEL`、`SET` 等）被拒绝，读命令正常。
+报错里 Redis 说得很清楚，它按配置要保存 RDB 快照，但当前没办法把数据落到磁盘，于是把可能修改数据集的命令全部禁用，读路径一点没受影响。
 
----
+## 二、写保护是它自己开的
 
-## 二、原理（重点）
-
-### 2.1 为什么写命令被拒绝？
-
-Redis 有一个保护机制 `stop-writes-on-bgsave-error`（默认 `yes`）：
-
-- Redis 按 `save` 规则定期在后台执行 `BGSAVE`，把内存快照写入 `dump.rdb`
-- 如果 `BGSAVE` **失败**，Redis 认为“持久化已不可靠”
-- 此时若继续接受写命令，一旦 Redis 重启，这些新写入的数据将**全部丢失**
-- 因此 Redis **主动拒绝所有写命令**，宁可中断服务也不丢数据
-
-这就是 `MISCONF` 错误的本质：不是 `DEL` 有问题，是 Redis 在保护你。
-
-### 2.2 为什么 `BGSAVE` 会失败？
-
-排查结果：
+Redis 有一个保护开关 `stop-writes-on-bgsave-error`，默认值是 `yes`，它按 `save` 规则定期在后台执行 `BGSAVE`，把内存快照写进 `dump.rdb`。`BGSAVE` 失败时 Redis 认定持久化已经不可靠，若继续接收写命令，重启之后这些新数据会全部丢失，所以它宁可中断服务也要拒绝写入，这就是 `MISCONF` 的本质，不是 `DEL` 有问题，是 Redis 不肯让数据静默丢失。
 
 ```redis
 redis-cli CONFIG GET dir   →  "/"
 ```
 
-Redis 的数据目录是 `/`（根目录）。而 Redis 进程以 `redis` 用户运行，**普通用户对 `/` 没有写权限**。`BGSAVE` 尝试在 `/` 下创建 `dump.rdb` 时被内核拒绝（`Permission denied`），保存失败。
+`CONFIG GET dir` 打出来是 `/`，而 Redis 进程以 `redis` 用户运行，普通用户对根目录没有写权限，`BGSAVE` 想在那里创建 `dump.rdb` 时被内核直接拒绝，内核返回的是 `Permission denied`，保存这一步必然失败。
 
-**根因**：源码编译安装时，`redis.conf` 默认 `dir ./`，而 systemd 服务未设置 `WorkingDirectory=`，进程工作目录为 `/`，相对路径 `./` 解析为 `/`。安装文档只 `chown` 了 `/var/lib/redis`，却没改 `dir` 配置，导致 Redis 根本没往那个目录写。
+再往上追是安装方式留下的坑，源码编译时 `redis.conf` 默认写着 `dir ./`，systemd 单元又没设 `WorkingDirectory=`，进程工作目录是 `/`，`./` 就解析成了 `/`。安装文档只 `chown` 了 `/var/lib/redis`，没人动 `dir` 那一行，Redis 从头到尾没往那个目录写过东西。
 
-### 2.3 为什么 `CONFIG SET dir` 被拒绝？
+## 三、`CONFIG SET` 改不动
+
+知道原因之后我第一个念头是热改，省得再来一次会卡死的重启，`CONFIG SET dir /var/lib/redis` 敲下去，回过来的却是另一条错。
 
 ```redis
 (error) ERR CONFIG SET failed ... can't set protected config
 ```
 
-Redis 7.0+ 将 `dir`、`dbfilename` 等“可控制文件写入位置”的配置标记为 **`PROTECTED_CONFIG`**。原因是：如果攻击者能动态修改 `dir`，就能让 Redis 把文件写到任意位置（如 `/etc/cron.d/`、`~/.ssh/`），实现提权或写入恶意文件。因此运行时禁止修改，必须改配置文件并重启。
+Redis 7.0 之后把 `dir`、`dbfilename` 这类能控制写入位置的配置标成了 `PROTECTED_CONFIG`。攻击者若能动态改 `dir`，就能让 Redis 往 `/etc/cron.d/`、`~/.ssh/` 这类地方写文件，提权和写恶意文件都靠这一手，所以这几个参数在运行时锁死，只能改配置文件再重启。
 
-### 2.4 为什么 `systemctl restart` 会卡住？
+## 四、重启也退不出去
 
-Redis 收到 `SIGTERM` 停止信号时，会**先尝试将内存数据同步保存到磁盘**，保存成功后才退出。但此时 `dir=/`，保存**必然失败**，Redis 拒绝退出以保护数据，systemd 的停止作业无限等待，终端就卡住了。
+那就重启，`systemctl restart redis` 敲下去之后终端挂住不动。Redis 收到 `SIGTERM` 时会先尝试把内存数据同步保存到磁盘，成功才退出，而此时 `dir` 还是 `/`，这次保存必然失败，它为了不丢数据拒绝退出，systemd 的停止作业就一直等。`dir` 错误让 `BGSAVE` 失败，停止时那次保存同样失败，进程不退，restart 自然卡死。
 
-这是 2.2 的连锁反应：`dir` 错误 → `BGSAVE` 失败 → 停止时保存也失败 → 进程不退出 → restart 卡死。
+## 五、我的处理顺序
 
----
+### 1. 先断开卡住的 restart
 
-## 三、解决方案
-
-### 3.1 中断卡住的 restart
+卡住的前台 `systemctl restart` 用 `Ctrl + C` 中断，再用 `pkill -9` 把拒绝退出的 Redis 强杀，这一步只为拿回控制权。
 
 ```bash
 Ctrl + C          # 中断前台 systemctl restart
 sudo pkill -9 redis-server   # 强制终止拒绝退出的 Redis
 ```
 
-### 3.2 临时禁用 RDB，防止重启再次卡住
+进程杀掉之后先别急着改 `dir`，把 `save` 规则全部注释掉更稳妥，停止时 Redis 跳过 RDB 保存直接退出，`systemctl restart` 就不再卡住。
 
 ```bash
 sudo sed -i 's/^save /# save /' /etc/redis/redis.conf
 ```
 
-**原理**：注释掉所有 `save` 规则后，Redis 停止时跳过 RDB 保存，直接退出，`systemctl restart` 不再卡住。
+### 2. 改 dir 与 logfile，重启验证
 
-### 3.3 修正 `dir` 和 `logfile`
+真正要修的是 `dir` 和 `logfile` 这两行，顺手把 `/var/lib/redis` 和 `/var/log/redis` 的属主都改成 `redis`，否则路径对了、权限没对，`BGSAVE` 照样失败。
 
 ```bash
 sudo sed -i 's|^dir .*|dir /var/lib/redis|' /etc/redis/redis.conf
@@ -89,7 +74,7 @@ sudo sed -i 's|^logfile .*|logfile /var/log/redis/redis-server.log|' /etc/redis/
 sudo chown -R redis:redis /var/lib/redis /var/log/redis
 ```
 
-### 3.4 重启并验证
+然后 daemon-reload 再重启，验证不能只看命令有没有报错，`CONFIG GET dir` 要返回 `/var/lib/redis`，`BGSAVE` 之后 `INFO persistence` 里的 `rdb_last_bgsave_status` 显示 `ok` 才算真落盘，`dump.rdb` 也要在目录里躺着。
 
 ```bash
 sudo systemctl daemon-reload
@@ -102,7 +87,9 @@ redis-cli INFO persistence | grep rdb_last_bgsave_status   # 应为 ok
 ls -l /var/lib/redis/dump.rdb   # 文件应存在
 ```
 
-### 3.5 恢复 RDB 持久化
+### 3. 恢复 RDB，确认写保护解除
+
+临时注释掉 `save` 只是应急，验完要把备份的配置还原，而还原会把 `dir` 和 `logfile` 覆盖回旧值，这两条 sed 还得再跑一遍。
 
 ```bash
 sudo cp /etc/redis/redis.conf.bak /etc/redis/redis.conf
@@ -112,11 +99,9 @@ sudo systemctl restart redis
 redis-cli INFO persistence | grep rdb_last_bgsave_status   # 确认 ok
 ```
 
-`rdb_last_bgsave_status` 变为 `ok` 后，`MISCONF` 写保护**自动解除**，`DEL` 恢复正常。
+`rdb_last_bgsave_status` 变成 `ok` 之后，`MISCONF` 写保护会自动解除，`DEL` 也跟着恢复正常。
 
----
-
-## 四、方案执行中遇到的问题
+## 六、这轮踩到的几个坑
 
 | 问题 | 原因 | 处理 |
 |---|---|---|
@@ -125,49 +110,33 @@ redis-cli INFO persistence | grep rdb_last_bgsave_status   # 确认 ok
 | 日志文件不存在 | `logfile ""`，日志走 journal | `journalctl -u redis`（服务名是 `redis` 不是 `redis-server`） |
 | `journalctl -u redis-server` 无输出 | 服务名错误 | 用 `-u redis` |
 
----
+## 七、装机时就该写死这几行
 
-## 五、长远避免
-
-### 5.1 安装时就写死关键配置
-
-源码安装后，**不要依赖 `redis.conf` 的默认值**。安装文档中应补上：
+故障修完只是第一步，源码安装之后别依赖 `redis.conf` 里的默认值，安装文档里就得把这两行补上。
 
 ```bash
 sudo sed -i 's|^dir .*|dir /var/lib/redis|' /etc/redis/redis.conf
 sudo sed -i 's|^logfile .*|logfile /var/log/redis/redis-server.log|' /etc/redis/redis.conf
 ```
 
-### 5.2 systemd 单元显式设置工作目录
-
-防止相对路径 `./` 再次解析到 `/`：
+systemd 单元里显式设置工作目录，防止相对的 `./` 再次被解析成 `/`，这比在文档里反复提醒更管用。
 
 ```ini
 [Service]
 WorkingDirectory=/var/lib/redis
 ```
 
-### 5.3 给停止操作加超时上限
-
-防止未来任何原因导致 Redis 拒绝退出时，`systemctl` 无限挂起：
+停止操作也该加个上限，防止将来任何原因让 Redis 拒绝退出时 `systemctl` 无限挂起，超过 60 秒 systemd 会强制 `SIGKILL`，终端不会再卡死。
 
 ```ini
 [Service]
 TimeoutStopSec=60
 ```
 
-60 秒后 systemd 强制 `SIGKILL`，终端不会卡死。
-
-### 5.4 加持久化状态监控
-
-定期检查 `rdb_last_bgsave_status`，在写保护触发前发现磁盘/权限问题：
+监控层面可以定期查 `rdb_last_bgsave_status`，在写保护触发之前发现磁盘和权限问题，接入 Prometheus 的 `redis_exporter` 或者写个简单的 cron 告警都行。
 
 ```bash
 redis-cli INFO persistence | grep rdb_last_bgsave_status
 ```
 
-可接入 Prometheus `redis_exporter` 或简单 cron 告警。
-
-### 5.5 理解保护机制，不要一关了之
-
-`stop-writes-on-bgsave-error no` 只是应急开关。**关掉它 = 持久化失效时仍接受写入 = 数据静默丢失风险**。正确做法永远是修根因（磁盘、权限、`dir`），而不是关保护。
+最后一条是心态上的，`stop-writes-on-bgsave-error no` 只是应急开关，关掉它等于持久化失效时照样接收写入，数据会静默丢失，正确做法永远是修根因，去查磁盘、权限和 `dir`。

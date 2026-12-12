@@ -2,79 +2,66 @@
 title: Ansible 从零到一：环境搭建、清单配置与首个 Playbook 实战（含排错实录）
 date: 2026/10/28
 categories: 
-  - 运维进阶  # 注意这里用的是列表，即使只有一个也可以写成单行
+  - 运维进阶
 tags: 
   - Linux
 banner: /img/head.png
-description: 本文记录了 Ansible 从安装、配置 Inventory 清单、解决 SSH 指纹与免密登录问题，到运行首个 Playbook，并总结“命令翻译成模块”的编写套路与排错经验的完整入门过程。
+description: 一台 Debian 主控端管三台虚拟机，从装 Ansible、写清单到第一份 playbook 跑通，中间撞上指纹校验、免密登录与解释器版本三类报错。
 ---
-> 环境说明：主控端系统为 Debian 13.7，受控端为三台虚拟机（192.168.118.101 ~ 103）。本文记录了从安装到成功运行首个剧本的完整过程，希望能帮你绕过新手常见的坑。
 
-## 一、Ansible 的安装下载
+## 一、装 Ansible 并确认版本
 
-在正式动手之前，先把 Ansible 装到主控端。执行安装命令：
+主控端是一台 Debian 13.7，受控端是三台虚拟机，地址从 192.168.118.101 排到 103。我原以为最难的是写剧本，动手后才发现时间全花在连通性上，ping 连着失败两轮。安装没什么可折腾，Debian 仓库有现成的包，装完顺手看一眼版本，模块文档跟着版本走，后面查参数时能对上。
+
 ```bash
 sudo apt install ansible
-```
-
-验证安装是否成功，查看版本信息：
-```bash
 ansible --version
 ```
 
-## 二、构建清单（Inventory）
+## 二、清单要写清楚管哪些机器
 
-装好 Ansible 之后，还不能直接管理机器——Ansible 需要先知道“要去管谁”。这份受控机器的名单，就是清单（Inventory）。
+Ansible 不会自己去网络上找机器，它先要一份名单，也就是清单。我给它单开了项目目录，清单文件叫 inventory.ini，三台虚拟机归进 myhosts 组，组名执行命令时要用到，拼错一个字母整条命令就落空。
 
-### 1. 创建项目文件夹
-养成好习惯，为 Ansible 项目建立独立的文件系统目录：
 ```bash
 mkdir ansible_project && cd ansible_project
-```
-
-### 2. 创建清单文件
-```bash
 touch inventory.ini
 ```
-写入受控虚拟机的 IP（简单分组）：
-```text
+
+```ini
 [myhosts]
 192.168.118.101
 192.168.118.102
 192.168.118.103
 ```
 
-### 3. 验证清单
-使用 Ansible 自带工具验证清单解析是否正常：
+清单写完先别急着 ping，用 ansible-inventory 带 --list 过一遍，它把解析结果按组打出来，格式或组名错了当场就报，比留到剧本执行到一半再回头翻文件省事。
+
 ```bash
 ansible-inventory -i inventory.ini --list
 ```
 ![验证清单](/img/Ansible/验证清单.png)
 
-### 4. 对清单中的 `myhosts` 组执行 Ping 操作
-清单没问题后，先用最轻量的 ping 模块探一探连通性：
+## 三、一次 ping 撞出三轮报错
+
 ```bash
 ansible myhosts -m ping -i inventory.ini
 ```
+
+第一次探连通性用最轻量的 ping 模块，第一下就红了，报错是 Host key verification failed。SSH 第一次连陌生主机要确认指纹，记录落在 ~/.ssh/known_hosts 里，这三台新机器没有记录，而 Ansible 不接受未知主机放行，握手阶段就把连接掐了。
 ![ping错误](/img/Ansible/ping错误.png)
 
-这里的报错是正常的。第一次通过 SSH 连接一台新机器时，SSH 客户端（也就是你的 Ansible 主控机）会要求确认目标主机的指纹。因为你的 `~/.ssh/known_hosts` 文件里没有这三台机器的记录，而 Ansible 默认的安全策略是拒绝连接未知主机，因此报了 `Host key verification failed`。
+处理办法是手动连一遍，让指纹落进 known_hosts，三台各连一次，问是否继续时输入 yes，这一步只解决指纹，密码那关还在后面。
 
-> **修复方案：**
-> 手动 SSH 连接一次，执行命令：
-> ```bash
-> ssh root@192.168.118.101  # 假设受控系统用户是 root
-> ssh root@192.168.118.102
-> ssh root@192.168.118.103
-> ```
-
-这里需要交互一下，选 `yes` 确认连接，需要对受控系统执行登录操作。
+```bash
+ssh root@192.168.118.101  # 假设受控系统用户是 root
+ssh root@192.168.118.102
+ssh root@192.168.118.103
+```
 ![交互](/img/Ansible/交互.png)
 
-重新 ping 还是报错：
+再 ping 还是红字，这次是 Permission denied。SSH 能连上，但 Ansible 走非交互式执行，每次人工输密码它就干不了活，主控端必须能用公钥直接登录受控端，先把密钥生成出来，再用 ssh-copy-id 推过去。
 ![ping错误1](/img/Ansible/ping错误1.png)
 
-这说明光确认指纹还不够，还需要免密登录。执行命令：
 ```bash
 # 如果你之前没生成过密钥，先执行这句，一路回车
 ssh-keygen -t rsa
@@ -85,33 +72,29 @@ ssh-copy-id debian@192.168.118.102
 ssh-copy-id debian@192.168.118.103
 ```
 
-再次 ping 就成功了！
+公钥推完再 ping，红字换成绿字，三台一起返回成功。前面两次失败都不是配置写错，而是 SSH 的信任链没建起来，指纹和公钥缺一样都不行。
 ![成功](/img/Ansible/成功.png)
 
-这里的报错是 Ansible 自动扫描到了受控机的 Python 解释器（`/usr/bin/python3.13`），但它警告你：如果没有在配置里“写死”，以后受控机如果安装了其他版本的 Python，Ansible 可能会找错版本导致报错。
+绿字里还夹着一行警告。Ansible 自动扫到了解释器路径 /usr/bin/python3.13，并提示不在配置里写死的话，以后受控机装了别的版本它可能挑错。这行警告不影响执行，我还是回清单补了两个组变量，ansible_user 指定登录账号，ansible_python_interpreter 固定解释器路径。
 
-> **消除方案：**
-> 重新打开清单文件，新增如下内容：
-> ```ini
-> [myhosts]
-> 192.168.118.101
-> 192.168.118.102
-> 192.168.118.103
-> 
-> [myhosts:vars]
-> ansible_user=debian
-> ansible_python_interpreter=/usr/bin/python3.13
-> ```
+```ini
+[myhosts]
+192.168.118.101
+192.168.118.102
+192.168.118.103
 
-再次 ping，红字警告消失，到这就完全胜利了！
+[myhosts:vars]
+ansible_user=debian
+ansible_python_interpreter=/usr/bin/python3.13
+```
+
+补完变量再 ping，红字消失，清单和登录这两块就算收拾干净了，接下来才是剧本。
 ![成功1](/img/Ansible/成功1.png)
 
-## 三、创建并运行第一个剧本（Playbook）
+## 四、第一份 playbook
 
-连通性没问题了，但 `ping` 只是单条命令，谈不上真正的“自动化运维”。要把一系列操作固化下来、批量执行，就得靠剧本（Playbook）——它才是 Ansible 的核心。
+ping 只能把一条命令推过去跑一次，谈不上编排。真正要把一批操作固化下来、每次按同样顺序执行，得靠剧本，也就是 playbook。我在项目目录里新建 playbook.yaml，两个任务，一个用 ping 模块探活，一个用 debug 打印 Hello world，hosts 指向 myhosts 组。
 
-### 1. 创建剧本文件
-在 Ansible 项目文件夹新建剧本文件 `playbook.yaml`，写入剧本信息：
 ```yaml
 - name: My first play
   hosts: myhosts
@@ -124,74 +107,46 @@ ssh-copy-id debian@192.168.118.103
        msg: Hello world
 ```
 
-### 2. 运行剧本
 ```bash
 ansible-playbook -i inventory.ini playbook.yaml
 ```
 
-运行结果：
+执行时用 -i 指定清单，playbook 名字跟在最后，三台结果按顺序打出来。收尾的 PLAY RECAP 里，ok=3 changed=0 unreachable=0 failed=0 就说明三台都到位，没有失败也没有意外变更。
 ![剧本成功](/img/Ansible/剧本成功.png)
 
-## 四、Playbook 编写技巧：剧本翻译笔记
+## 五、一条命令怎么变成 task
 
-第一个剧本跑通了，接下来自然要面对一个问题：日常运维里那一堆 shell 命令，该怎么变成 Playbook？其实写剧本的核心思路只有一句话，理解它之后，写剧本就不再是“背语法”，而是“做翻译”。
+第一个剧本跑通只说明管道通了，真正写的时候面对的是一堆日常 shell 命令。我后来的习惯是先在机器上手动做一遍，拿到确切命令，再去模块库里找对应的模块，而不是对着 YAML 硬凑。
 
-### 核心一句话
-
-**写剧本 = 把命令翻译成模块。**
-
-> 有了这个认知，下面的“翻译七步”就是一个可复用的套路：从一条命令出发，一步步落到一份能跑的 YAML。
-
-### 翻译七步
-
-#### 1. 手动做一遍，记下命令
-
-先别急着写 YAML，把你要做的事在机器上手动跑一遍，拿到确切的命令：
 ```bash
 hostnamectl set-hostname node1
 ```
 
-#### 2. 查对应模块
+找模块靠 ansible-doc 的 -l 参数，它列出全部模块名，接一个 grep 过滤关键词，要改主机名就搜 hostname。模块找到还得看它认哪些参数，ansible-doc 后面直接跟模块名就是文档，改主机名的参数叫 name，值填目标主机名。
 
-拿到命令后，去 Ansible 的模块库里找“翻译对照”：
 ```bash
 ansible-doc -l | grep -i hostname
-```
-
-得到模块名：`hostname`
-
-#### 3. 看模块参数
-
-模块找到了，还要确认它有哪些参数、参数叫什么名字：
-```bash
 ansible-doc hostname
 ```
 
-找到参数：`name`
+参数对上，一个 task 就成型了，写法是名字、模块、参数三层，name 只是任务描述，真正干活的是下面那个模块，缩进或参数名错一个字符它就跑不起来。
 
-#### 4. 写 task
-
-命令、模块、参数都齐了，就可以把命令“翻译”成一个任务（task）：
 ```yaml
 - name: 修改主机名
   ansible.builtin.hostname:
     name: node1
 ```
 
-#### 5. 固定值换变量
+写死 node1 只能管一台，换成变量才能复用。inventory_hostname 是内置变量，值是清单里登记的主机名，填进 name 之后，同一个 task 在三台机器上会各自改自己的名字。
 
-能写死，更要能复用。把写死的值替换成变量，让同一个 task 适配不同的机器：
 ```yaml
 - name: 修改主机名
   ansible.builtin.hostname:
     name: "{{ inventory_hostname }}"
 ```
 
-`inventory_hostname` 的值 = inventory 里写的主机名。
+单个 task 只是零件，要被执行得装进 play，一个 play 至少要有 hosts 和 tasks 两段，become 打开表示提权执行，这几样凑齐 Ansible 才认。
 
-#### 6. 塞进 play 结构
-
-单个 task 只是零件，要装进完整的 play 结构里才能被 Ansible 执行：
 ```yaml
 ---
 - name: 基础配置
@@ -204,18 +159,13 @@ ansible-doc hostname
 ...
 ```
 
-#### 7. 验证
+改完别直接往生产上跑，先拿 --syntax-check 过语法，它只查文件不连机器；再用 --check --diff 走演练，把将要发生的变化打出来；两步都干净才正式执行。查模块的捷径我整理成了表，常见命令和对应模块照着找比翻文档快。
 
-写完别急着直接跑，先用三步验证层层把关，避免“一跑就炸”：
 ```bash
 ansible-playbook -i inventory.ini xxx.yaml --syntax-check
 ansible-playbook -i inventory.ini xxx.yaml --check --diff
 ansible-playbook -i inventory.ini xxx.yaml
 ```
-
-### 命令 ↔ 模块对照
-
-翻译的关键在于“查到对的模块”。下面这张表把常见命令和对应的模块整理在一起，写剧本时可以直接查：
 
 | 命令 | 模块 |
 |------|------|
@@ -226,9 +176,9 @@ ansible-playbook -i inventory.ini xxx.yaml
 | `sed -i` | `lineinfile` |
 | `cp` | `copy` / `template` |
 
-### 缩进规则
+## 六、缩进和几个后来才明白的点
 
-YAML 靠缩进表达层级，写错缩进是最常见的翻车点。记住这条规则即可：
+YAML 靠缩进表达层级，缩进写错是这活里最常见的翻车点，Ansible 报的位置经常指不到真正出问题的那一行。冒号后面必须有空格，同层的键左对齐，参数的缩进比模块名多两格，下面这段骨架就是照这个排的。
 
 ```yaml
 - name: task名              # 2空格 + "- "
@@ -236,23 +186,4 @@ YAML 靠缩进表达层级，写错缩进是最常见的翻车点。记住这条
     参数: 值                 # 比模块名多缩进 2 格
 ```
 
-- 冒号后必须有空格
-- 同级对齐
-- 参数比模块名多缩进 2 格
-
-### 翻译口诀
-
-把上面的套路浓缩成一句话，写剧本时照着走就行：
-
-**手动命令 → 查模块 → 看参数 → 写 YAML → 换变量 → 套结构 → 三步验证。**
-
-## 五、实战心得与常见误区
-
-走完“安装 → 清单 → 剧本 → 翻译套路”这一整条路，再把下面这几点记住，能少踩很多坑：
-
-1. **关于报错**：Ansible 入门阶段遇到 `Host key verification failed`（未记录指纹）和 `Permission denied`（未配置免密）是必经之路。手动 SSH 一次并配置 `ssh-copy-id` 是最一劳永逸的做法。
-2. **关于“受控端没有反应”**：这是 Ansible 的设计哲学。Ansible 是集中式输出，受控机在后台静默执行，结果会通过网络统一返回到主控端的屏幕上。你不需要去每台受控机上检查。
-3. **关于 `PLAY RECAP`**：如果看到 `ok=3 changed=0 unreachable=0 failed=0`，说明三台机器均执行成功，没有任何异常，这就是最完美的状态。
-
----
-
+还有一件容易被当成故障的事，受控端毫无反应。命令发下去，三台机器屏幕上什么都没有，其实 Ansible 是集中式输出，受控机后台静默执行，结果统一回到主控端。这一圈走下来，装、清单、ping、剧本本身技术含量都不高，卡住人的全在连接和格式上。
